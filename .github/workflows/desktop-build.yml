@@ -18,6 +18,12 @@ name: Build desktop apps
 #     gh workflow run desktop-build.yml -R MichaelYagi/fetchbox-artifacts -f tag=main -f publish=false
 #
 # Secrets: FETCHBOX_RELEASE_TOKEN, only to publish (see the publish-release job).
+#          MACOS_SIGNING_P12 (base64) and MACOS_SIGNING_PASSWORD: Fetchbox's own self-signed
+#          code-signing certificate. Every macOS build is signed with the same one, so macOS
+#          sees each version as the same app and keeps the folder permissions it was given
+#          (an ad-hoc signature changes with every build, so macOS asked again each update).
+#          Not Apple's: Gatekeeper's first-open step stays. Without the secrets (a fork, say)
+#          the build stays ad-hoc signed.
 on:
   repository_dispatch:
     types: [public-tag]
@@ -114,6 +120,44 @@ jobs:
             linux)   PYTHON=python packaging/build-linux.sh ;;
             windows) pwsh -File packaging/build-windows.ps1 ;;
           esac
+      # Before anything tests or packages it: the .dmg, the smoke tests and the update test
+      # all use the signed app.
+      - name: Sign (macOS)
+        if: matrix.os == 'macos'
+        env:
+          P12: ${{ secrets.MACOS_SIGNING_P12 }}
+          P12_PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
+        run: |
+          APP=dist/Fetchbox.app
+          if [ -z "$P12" ] || [ -z "$P12_PASSWORD" ]; then
+            echo "::warning::No signing certificate: the app stays ad-hoc signed (macOS will ask for folder permissions again after each update)"
+            exit 0
+          fi
+          KC="$RUNNER_TEMP/fetchbox-signing.keychain-db"
+          KCPW="$(uuidgen)"
+          umask 077
+          printf '%s' "$P12" | base64 --decode > "$RUNNER_TEMP/signing.p12"
+          security create-keychain -p "$KCPW" "$KC"
+          security set-keychain-settings -lut 3600 "$KC"
+          security unlock-keychain -p "$KCPW" "$KC"
+          security import "$RUNNER_TEMP/signing.p12" -k "$KC" -P "$P12_PASSWORD" -T /usr/bin/codesign > /dev/null
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KCPW" "$KC" > /dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          # self-signed: trusted for code signing on this (throwaway) runner only
+          openssl pkcs12 -in "$RUNNER_TEMP/signing.p12" -passin env:P12_PASSWORD -nokeys -clcerts -legacy -out "$RUNNER_TEMP/signing.pem" 2>/dev/null \
+            || openssl pkcs12 -in "$RUNNER_TEMP/signing.p12" -passin env:P12_PASSWORD -nokeys -clcerts -out "$RUNNER_TEMP/signing.pem"
+          sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$RUNNER_TEMP/signing.pem" \
+            || echo "::warning::couldn't mark the certificate trusted on the runner"
+          rm -f "$RUNNER_TEMP/signing.p12"
+          ID="$(security find-identity -p codesigning "$KC" | awk '/Fetchbox Code Signing/ {print $2; exit}')"
+          [ -n "$ID" ] || { security find-identity -p codesigning "$KC"; echo "::error::the signing identity isn't in the keychain"; exit 1; }
+          codesign --force --deep --timestamp=none --keychain "$KC" --sign "$ID" "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          # What macOS remembers the app by (its "designated requirement"): the same for every
+          # release signed with this certificate
+          codesign --display --requirements - "$APP" 2>&1 | sed -n 's/^designated => /designated requirement: /p'
+          codesign --display --verbose=2 "$APP" 2>&1 | grep -E '^(Identifier|Authority|Signature)'
+          security delete-keychain "$KC"
       - name: Locate the program
         id: exe
         run: |
@@ -271,7 +315,7 @@ jobs:
           if ! grep -q "## Desktop downloads" <<< "$notes"; then
             {
               printf '%s\n\n## Desktop downloads\n\n' "$notes"
-              echo "Unsigned; each comes with a README (getting past SmartScreen / Gatekeeper), LICENSE and THIRD-PARTY-NOTICES."
+              echo "Windows and Linux are unsigned; macOS is signed with Fetchbox's own certificate (the same every release, so macOS keeps its folder permissions across updates), not Apple's. Each comes with a README (getting past SmartScreen / Gatekeeper the first time), LICENSE and THIRD-PARTY-NOTICES."
               echo
               echo '- **Windows 10/11:** `-Setup.exe` installs for your user (no administrator needed); the `.zip` runs without installing.'
               echo '- **macOS:** the `.dmg` for your Mac (Apple Silicon or Intel); drag Fetchbox to Applications.'
