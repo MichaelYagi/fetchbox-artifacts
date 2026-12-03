@@ -220,6 +220,7 @@ jobs:
       # Each installer as a user would meet it: install, check what it set up, run the
       # installed copy, uninstall.
       - name: Test the installers
+        timeout-minutes: 12  # (seconds normally: a hang fails here, with the installer's log)
         env:
           MSYS_NO_PATHCONV: "1"
           NAME: ${{ steps.pkg.outputs.name }}
@@ -256,20 +257,23 @@ jobs:
               "$PY" packaging/smoke_test.py "/tmp/my apps/Fetchbox.app/Contents/MacOS/Fetchbox" "$WANT" ;;
             windows)
               APP="$LOCALAPPDATA/Programs/Fetchbox"
-              "./$NAME-Setup.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS=startup /LOG=setup.log \
-                || { cat setup.log; exit 1; }
+              # each installer run has 5 minutes (seconds normally); its log is shown if it fails
+              timeout 300 "./$NAME-Setup.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS=startup \
+                /LOG=setup.log || { echo "::error::the install failed or hung"; cat setup.log; exit 1; }
               test -f "$APP/Fetchbox.exe"
               test -f "$APPDATA/Microsoft/Windows/Start Menu/Programs/Fetchbox.lnk"
               reg query 'HKCU\Software\Microsoft\Windows\CurrentVersion\Run' /v Fetchbox
               "$PY" packaging/smoke_test.py "$APP/Fetchbox.exe" "$WANT"
               # The tray's update: the same installer, silently, over the installed copy,
               # and Fetchbox must start again afterwards
-              "./$NAME-Setup.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /FORCECLOSEAPPLICATIONS \
-                /RELAUNCH=1 /LOG=update.log || { cat update.log; exit 1; }
+              timeout 300 "./$NAME-Setup.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART \
+                /FORCECLOSEAPPLICATIONS /RELAUNCH=1 /LOG=update.log \
+                || { echo "::error::the update install failed or hung"; cat update.log; \
+                     tasklist /FI "IMAGENAME eq Fetchbox.exe"; exit 1; }
               for i in $(seq 1 30); do tasklist /FI "IMAGENAME eq Fetchbox.exe" | grep -qi fetchbox.exe && break; sleep 1; done
               tasklist /FI "IMAGENAME eq Fetchbox.exe" | grep -qi fetchbox.exe || { echo "::error::not started again after the update"; exit 1; }
               taskkill /F /T /IM Fetchbox.exe > /dev/null
-              "$APP/unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+              timeout 300 "$APP/unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
               # the uninstaller hands over to a copy of itself and returns at once
               for i in $(seq 1 60); do [ -e "$APP/Fetchbox.exe" ] || break; sleep 1; done
               if [ -e "$APP/Fetchbox.exe" ]; then echo "::error::not uninstalled"; exit 1; fi
