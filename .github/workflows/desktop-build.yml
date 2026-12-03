@@ -290,7 +290,12 @@ jobs:
         timeout-minutes: 6
         env: { MSYS_NO_PATHCONV: "1", NAME: "${{ steps.pkg.outputs.name }}" }
         run: |
-          # the same installer, silently, over the installed copy; Fetchbox starts again
+          # the same installer, silently, over the installed copy; Fetchbox starts again.
+          # As on a real computer, this install's data folder has run an older version:
+          # so the tray starts as after an update (no new browser tab). A brand-new data
+          # folder made it open Edge's first run here, which froze the step (no limit or
+          # log took effect).
+          mkdir -p "$LOCALAPPDATA/Fetchbox" && echo 0.0.1 > "$LOCALAPPDATA/Fetchbox/last-version"
           echo "[$(date +%T)] update"
           timeout 300 "./$NAME-Setup.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART \
             /FORCECLOSEAPPLICATIONS /RELAUNCH=1 /LOG=update.log \
