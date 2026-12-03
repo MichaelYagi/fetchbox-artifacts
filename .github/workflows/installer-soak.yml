@@ -1,0 +1,91 @@
+name: Installer soak (Windows)
+
+# A test only (publishes nothing): a released Windows installer's install -> update ->
+# uninstall, exactly as desktop-build.yml tests it, many rounds on several machines at
+# once, to catch a rare hang (seen once, 0.10.50: the step sat 30+ minutes after the
+# first smoke test). Every command is timed and limited; a hang prints the installer's
+# log and every process with its parent, and the round carries on.
+#   gh workflow run installer-soak.yml -R MichaelYagi/fetchbox-artifacts -f tag=v0.10.51
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release whose Windows installer to test (vX.Y.Z)"
+        required: true
+        type: string
+      rounds:
+        description: "Rounds per machine"
+        required: false
+        type: string
+        default: "8"
+
+permissions:
+  contents: read
+
+jobs:
+  soak:
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3, 4]
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      TAG: ${{ inputs.tag }}
+      ROUNDS: ${{ inputs.rounds }}
+      MSYS_NO_PATHCONV: "1"
+    steps:
+      - name: Check the tag
+        shell: bash
+        run: '[[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] && [[ "$ROUNDS" =~ ^[0-9]{1,2}$ ]]'
+      - uses: actions/checkout@v4
+        with:
+          repository: MichaelYagi/fetchbox
+          ref: ${{ inputs.tag }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: The released installer
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "$TAG" -R MichaelYagi/fetchbox -p "*-Setup.exe" -D .
+      - name: Rounds
+        shell: bash
+        run: |
+          SETUP=$(ls *-Setup.exe); WANT="${TAG#v}"; APP="$LOCALAPPDATA/Programs/Fetchbox"
+          t() { echo "[$(date +%H:%M:%S)] $*"; }
+          procs() {
+            powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { \$_.Name -match 'Fetchbox|Setup|\.tmp|unins' } | Select-Object ProcessId,ParentProcessId,Name,CommandLine | Format-Table -AutoSize -Wrap | Out-String -Width 300"
+          }
+          run() {  # name, log, command...: timed, limited to 5 minutes
+            local name=$1 log=$2; shift 2
+            t "start $name"
+            local s=$(date +%s)
+            if timeout 300 "$@"; then t "done $name ($(( $(date +%s) - s ))s)"; return 0; fi
+            local code=$?
+            echo "::error::$name: exit $code after $(( $(date +%s) - s ))s (124: hung, killed)"
+            [ -f "$log" ] && { echo "--- $log"; cat "$log"; }
+            echo "--- processes"; procs
+            HUNG=$((HUNG + 1)); return 0
+          }
+          HUNG=0
+          for r in $(seq 1 "$ROUNDS"); do
+            echo "================ round $r"
+            rm -f setup.log update.log
+            run install setup.log "./$SETUP" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS=startup /LOG=setup.log
+            run smoke "" python packaging/smoke_test.py "$APP/Fetchbox.exe" "$WANT"
+            t "processes after the smoke test:"; procs
+            run update update.log "./$SETUP" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /FORCECLOSEAPPLICATIONS /RELAUNCH=1 /LOG=update.log
+            for i in $(seq 1 30); do tasklist /FI "IMAGENAME eq Fetchbox.exe" | grep -qi fetchbox.exe && break; sleep 1; done
+            tasklist /FI "IMAGENAME eq Fetchbox.exe" | grep -qi fetchbox.exe && t "relaunched" || echo "::warning::not started again after the update"
+            taskkill /F /T /IM Fetchbox.exe > /dev/null 2>&1 || true
+            run uninstall "" "$APP/unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+            for i in $(seq 1 60); do [ -e "$APP/Fetchbox.exe" ] || break; sleep 1; done
+            [ -e "$APP/Fetchbox.exe" ] && echo "::warning::not uninstalled"
+            taskkill /F /T /IM Fetchbox.exe > /dev/null 2>&1 || true
+            rm -rf "$LOCALAPPDATA/Fetchbox"   # fresh, as on a new machine
+            t "round $r ok"
+          done
+          echo "hangs: $HUNG"
+          [ "$HUNG" = 0 ]
