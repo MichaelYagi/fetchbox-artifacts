@@ -302,7 +302,14 @@ jobs:
         timeout-minutes: 3
         run: |
           for i in $(seq 1 30); do tasklist /FI "IMAGENAME eq Fetchbox.exe" | grep -qi fetchbox.exe && break; sleep 1; done
-          tasklist /FI "IMAGENAME eq Fetchbox.exe" | grep -qi fetchbox.exe || { echo "::error::not started again after the update"; exit 1; }
+          if ! tasklist /FI "IMAGENAME eq Fetchbox.exe" | grep -qi fetchbox.exe; then
+            echo "::error::not started again after the update"
+            echo "--- what the installer ran (update.log)"
+            grep -iE "run entr|executing|filename|exit code|process|relaunch|\[Run\]" update.log || tail -40 update.log
+            echo "--- Fetchbox's own log (did it start, and quit?)"
+            for f in "$LOCALAPPDATA"/Fetchbox/logs/*.log; do [ -f "$f" ] && { echo "## $f"; tail -40 "$f"; }; done
+            exit 1
+          fi
           echo "[$(date +%T)] running again; stopping it"
           timeout 60 taskkill /F /T /IM Fetchbox.exe > /dev/null
       - name: "Windows installer: uninstall"
