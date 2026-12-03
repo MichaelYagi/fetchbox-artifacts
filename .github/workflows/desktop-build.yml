@@ -68,6 +68,8 @@ jobs:
           fi
           echo "Building $TAG (publish: $PUBLISH)"
 
+  # The tests run alongside the builds (not before them): nothing is published until both
+  # have passed (publish-release needs both).
   tests:
     needs: validate
     runs-on: ubuntu-latest
@@ -79,11 +81,17 @@ jobs:
           ref: ${{ env.TAG }}
       - uses: astral-sh/setup-uv@v6
       - run: uv sync --python ${{ env.PYTHON }}
-      - run: uv run pytest -q
+      - name: Tests (in parallel where the tag has pytest-xdist, from 0.10.47)
+        run: |
+          if uv run python -c "import xdist" 2>/dev/null; then
+            uv run pytest -n auto --dist worksteal --reruns 1 -q
+          else
+            uv run pytest -q
+          fi
 
   build:
     name: ${{ matrix.label }}
-    needs: [validate, tests]
+    needs: validate
     # Built natively on each architecture (no cross-compiling, no universal2: not every
     # compiled dependency ships universal2 wheels). macos-15-intel is GitHub's last Intel
     # runner image (until about August 2027).
@@ -283,7 +291,7 @@ jobs:
   # DESKTOP_DISPATCH_TOKEN, which covers both repos).
   publish-release:
     name: Publish to the public release
-    needs: build
+    needs: [build, tests]
     if: github.event_name == 'repository_dispatch' || inputs.publish
     runs-on: ubuntu-latest
     timeout-minutes: 45
