@@ -220,7 +220,8 @@ jobs:
       # Each installer as a user would meet it: install, check what it set up, run the
       # installed copy, uninstall.
       - name: Test the installers
-        timeout-minutes: 12  # (seconds normally: a hang fails here, with the installer's log)
+        if: matrix.os != 'windows'
+        timeout-minutes: 12
         env:
           MSYS_NO_PATHCONV: "1"
           NAME: ${{ steps.pkg.outputs.name }}
@@ -255,33 +256,69 @@ jobs:
               "$PY" -c "import subprocess; from pathlib import Path; from fetchbox import updater; s = updater.macos_script(Path('/tmp/update.dmg'), Path('/tmp/my apps/Fetchbox.app'), wait_pid=999999, relaunch=False); subprocess.run(['/bin/sh', str(s)], check=True)"
               if [ -e "/tmp/my apps/Fetchbox.app/OLD-COPY" ]; then echo "::error::the app wasn't replaced"; exit 1; fi
               "$PY" packaging/smoke_test.py "/tmp/my apps/Fetchbox.app/Contents/MacOS/Fetchbox" "$WANT" ;;
-            windows)
-              APP="$LOCALAPPDATA/Programs/Fetchbox"
-              # each installer run has 5 minutes (seconds normally); its log is shown if it fails
-              timeout 300 "./$NAME-Setup.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS=startup \
-                /LOG=setup.log || { echo "::error::the install failed or hung"; cat setup.log; exit 1; }
-              test -f "$APP/Fetchbox.exe"
-              test -f "$APPDATA/Microsoft/Windows/Start Menu/Programs/Fetchbox.lnk"
-              reg query 'HKCU\Software\Microsoft\Windows\CurrentVersion\Run' /v Fetchbox
-              "$PY" packaging/smoke_test.py "$APP/Fetchbox.exe" "$WANT"
-              # The tray's update: the same installer, silently, over the installed copy,
-              # and Fetchbox must start again afterwards
-              timeout 300 "./$NAME-Setup.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART \
-                /FORCECLOSEAPPLICATIONS /RELAUNCH=1 /LOG=update.log \
-                || { echo "::error::the update install failed or hung"; cat update.log; \
-                     tasklist /FI "IMAGENAME eq Fetchbox.exe"; exit 1; }
-              for i in $(seq 1 30); do tasklist /FI "IMAGENAME eq Fetchbox.exe" | grep -qi fetchbox.exe && break; sleep 1; done
-              tasklist /FI "IMAGENAME eq Fetchbox.exe" | grep -qi fetchbox.exe || { echo "::error::not started again after the update"; exit 1; }
-              taskkill /F /T /IM Fetchbox.exe > /dev/null
-              timeout 300 "$APP/unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
-              # the uninstaller hands over to a copy of itself and returns at once
-              for i in $(seq 1 60); do [ -e "$APP/Fetchbox.exe" ] || break; sleep 1; done
-              if [ -e "$APP/Fetchbox.exe" ]; then echo "::error::not uninstalled"; exit 1; fi
-              if reg query 'HKCU\Software\Microsoft\Windows\CurrentVersion\Run' /v Fetchbox > /dev/null 2>&1; then
-                echo '::error::the login entry is still there'; exit 1
-              fi ;;
           esac
           echo "installers ok"
+      # Windows: the installer test one step per command, each with its own limit. Twice the
+      # whole machine stopped answering in here (no limit took effect, no log was saved):
+      # GitHub saves each step's log as it ends, so the last one saved says where.
+      - name: "Windows installer: install"
+        if: matrix.os == 'windows'
+        timeout-minutes: 6
+        env: { MSYS_NO_PATHCONV: "1", NAME: "${{ steps.pkg.outputs.name }}" }
+        run: |
+          echo "[$(date +%T)] install"
+          timeout 300 "./$NAME-Setup.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS=startup \
+            /LOG=setup.log || { echo "::error::the install failed or hung"; cat setup.log; exit 1; }
+          APP="$LOCALAPPDATA/Programs/Fetchbox"
+          test -f "$APP/Fetchbox.exe"
+          test -f "$APPDATA/Microsoft/Windows/Start Menu/Programs/Fetchbox.lnk"
+          reg query 'HKCU\Software\Microsoft\Windows\CurrentVersion\Run' /v Fetchbox
+          echo "[$(date +%T)] installed"
+      - name: "Windows installer: the installed copy runs"
+        if: matrix.os == 'windows'
+        timeout-minutes: 5
+        env:
+          MSYS_NO_PATHCONV: "1"
+          WANT: ${{ needs.validate.outputs.version || 'any' }}
+          PY: ${{ steps.exe.outputs.python }}
+        run: |
+          echo "[$(date +%T)] smoke test"
+          timeout 240 "$PY" packaging/smoke_test.py "$LOCALAPPDATA/Programs/Fetchbox/Fetchbox.exe" "$WANT"
+          echo "[$(date +%T)] processes left:"; tasklist /FI "IMAGENAME eq Fetchbox.exe"
+      - name: "Windows installer: the tray's update"
+        if: matrix.os == 'windows'
+        timeout-minutes: 6
+        env: { MSYS_NO_PATHCONV: "1", NAME: "${{ steps.pkg.outputs.name }}" }
+        run: |
+          # the same installer, silently, over the installed copy; Fetchbox starts again
+          echo "[$(date +%T)] update"
+          timeout 300 "./$NAME-Setup.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART \
+            /FORCECLOSEAPPLICATIONS /RELAUNCH=1 /LOG=update.log \
+            || { echo "::error::the update install failed or hung"; cat update.log; \
+                 tasklist /FI "IMAGENAME eq Fetchbox.exe"; exit 1; }
+          echo "[$(date +%T)] updated"
+      - name: "Windows installer: started again"
+        if: matrix.os == 'windows'
+        timeout-minutes: 3
+        run: |
+          for i in $(seq 1 30); do tasklist /FI "IMAGENAME eq Fetchbox.exe" | grep -qi fetchbox.exe && break; sleep 1; done
+          tasklist /FI "IMAGENAME eq Fetchbox.exe" | grep -qi fetchbox.exe || { echo "::error::not started again after the update"; exit 1; }
+          echo "[$(date +%T)] running again; stopping it"
+          timeout 60 taskkill /F /T /IM Fetchbox.exe > /dev/null
+      - name: "Windows installer: uninstall"
+        if: matrix.os == 'windows'
+        timeout-minutes: 4
+        run: |
+          APP="$LOCALAPPDATA/Programs/Fetchbox"
+          echo "[$(date +%T)] uninstall"
+          timeout 180 "$APP/unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+          # the uninstaller hands over to a copy of itself and returns at once
+          for i in $(seq 1 60); do [ -e "$APP/Fetchbox.exe" ] || break; sleep 1; done
+          if [ -e "$APP/Fetchbox.exe" ]; then echo "::error::not uninstalled"; exit 1; fi
+          if reg query 'HKCU\Software\Microsoft\Windows\CurrentVersion\Run' /v Fetchbox > /dev/null 2>&1; then
+            echo '::error::the login entry is still there'; exit 1
+          fi
+          echo "[$(date +%T)] installers ok"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
