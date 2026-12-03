@@ -305,6 +305,7 @@ jobs:
       - name: "Windows installer: started again"
         if: matrix.os == 'windows'
         timeout-minutes: 3
+        env: { MSYS_NO_PATHCONV: "1" }  # (else Git's bash turns tasklist's /FI into a path)
         run: |
           for i in $(seq 1 30); do tasklist /FI "IMAGENAME eq Fetchbox.exe" | grep -qi fetchbox.exe && break; sleep 1; done
           if ! tasklist /FI "IMAGENAME eq Fetchbox.exe" | grep -qi fetchbox.exe; then
@@ -320,6 +321,7 @@ jobs:
       - name: "Windows installer: uninstall"
         if: matrix.os == 'windows'
         timeout-minutes: 4
+        env: { MSYS_NO_PATHCONV: "1" }
         run: |
           APP="$LOCALAPPDATA/Programs/Fetchbox"
           echo "[$(date +%T)] uninstall"
